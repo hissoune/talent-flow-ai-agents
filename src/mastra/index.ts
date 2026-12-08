@@ -1,40 +1,79 @@
+
 import { Mastra } from '@mastra/core/mastra';
-import { LibSQLStore } from '@mastra/libsql';
-import { DuckDBStore } from '@mastra/duckdb';
-import { MastraCompositeStore } from '@mastra/core/storage';
-import {
-  MastraStorageExporter,
-  MastraPlatformExporter,
-  Observability,
-  SensitiveDataFilter,
-} from '@mastra/observability';
-import { agent } from './agents/agent';
-import { startScheduleTool, stopScheduleTool } from './tools/schedule-tools';
+import { registerApiRoute } from '@mastra/core/server';
+import { z } from 'zod';
+
+import { intakeAgent } from './agents/intake.agent';
+import { extractJobBriefWorkflow } from './workflows/extract-job-brief.workflow';
+
+const IntakeRequestSchema = z.object({
+  context: z.object({
+    job: z.object({
+      title: z.string().nullable(),
+      description: z.string().nullable(),
+      location: z.string().nullable(),
+    }),
+  }),
+  messages: z.array(
+    z.object({
+      role: z.enum(['user', 'assistant']),
+      content: z.string(),
+    }),
+  ).min(1),
+});
 
 export const mastra = new Mastra({
-  bundler: {
-    externals: ['@duckdb/node-bindings'],
+  agents: {
+    intakeAgent,
   },
-  agents: { agent },
-  tools: { startScheduleTool, stopScheduleTool },
-  storage: new MastraCompositeStore({
-    id: 'composite-storage',
-    default: new LibSQLStore({
-      id: 'mastra-storage',
-      url: process.env.TURSO_DATABASE_URL || 'file:./mastra.db',
-      authToken: process.env.TURSO_AUTH_TOKEN || undefined,
-    }),
-    domains: {
-      observability: await new DuckDBStore().getStore('observability'),
-    },
-  }),
-  observability: new Observability({
-    configs: {
-      default: {
-        serviceName: 'mastra',
-        exporters: [new MastraStorageExporter(), new MastraPlatformExporter()],
-        spanOutputProcessors: [new SensitiveDataFilter()],
-      },
-    },
-  }),
+
+  workflows: {
+    extractJobBriefWorkflow,
+  },
+
+  server: {
+    apiRoutes: [
+      registerApiRoute('/intake/respond', {
+        method: 'POST',
+
+        handler: async (c) => {
+          const body = await c.req.json();
+
+          const parsed = IntakeRequestSchema.safeParse(body);
+
+          if (!parsed.success) {
+            return c.json(
+              {
+                error: 'Invalid intake request',
+                issues: parsed.error.issues,
+              },
+              400,
+            );
+          }
+
+          const { context, messages } = parsed.data;
+          const mastraMessages = messages.map((message, index) => ({
+            ...message,
+            id: `${message.role}-${Date.now()}-${index}`,
+            createdAt: new Date(),
+          }));
+
+          const response = await intakeAgent.generate([
+            {
+              role: 'system',
+              content: `
+                INITIAL JOB CONTEXT:
+                ${JSON.stringify(context.job, null, 2)}
+              `,
+            },
+            ...mastraMessages,
+          ]);
+
+          return c.json({
+            text: response.text,
+          });
+        },
+      }),
+    ],
+  },
 });
